@@ -42,7 +42,13 @@ abstract class DownloadAssetsZipTask extends DefaultTask {
 
 	@OutputFile abstract RegularFileProperty getResolvedAssetsZip()
 	@OutputFile abstract RegularFileProperty getResolvedAssetsWrapper()
-	@OutputFile abstract RegularFileProperty getTokenCacheFile()
+	@Internal abstract RegularFileProperty getTokenCacheFile()
+	@Input abstract Property<Boolean> getRefreshAssets()
+
+	DownloadAssetsZipTask() {
+		refreshAssets.convention(false)
+		outputs.upToDateWhen { false }
+	}
 
 	@Internal
 	transient Closure<HttpClient> createHttpClientOverride
@@ -348,18 +354,22 @@ Code: ${userCode}
 
 		cleanupTemporaryDownloadFiles(wrapper, assetsZip)
 
-		if (assetsZip.exists() && assetsZip.length() > 0) {
-			logger.lifecycle("Using cached extracted Hytale assets zip: ${assetsZip}")
+		if (hasHytaleHomeOverride()) {
+			def localAssetsZip = resolveLocalAssetsZip(patch)
+			if (localAssetsZip == null) {
+				throw new GradleException('Explicit hytale_home override does not contain Assets.zip')
+			}
+			validateZipFile(localAssetsZip, 'Explicit Assets.zip override')
+			logger.warn("Using explicit Assets.zip override; verify it matches ${patch}/${version}: ${localAssetsZip}")
 			return
 		}
 
-		if (hasHytaleHomeOverride()) {
-			def localAssetsZip = resolveLocalAssetsZip(patch)
-			if (localAssetsZip != null) {
-				logger.lifecycle("Using hytaleHomeOverride Assets.zip directly; downloadAssetsZip has nothing to cache: ${localAssetsZip}")
-				return
-			}
+		if (!refreshAssets.get() && HytaleAssetCache.matches(assetsZip, patch, version)) {
+			logger.lifecycle("Using verified cached Hytale assets: ${assetsZip}")
+			return
 		}
+		logger.lifecycle("Refreshing Hytale asset cache for ${patch}/${version}")
+		Files.deleteIfExists(HytaleAssetCache.metadataFile(assetsZip).toPath())
 
 		def json = new JsonSlurper()
 
@@ -473,6 +483,7 @@ Code: ${userCode}
 
 					logger.lifecycle("Downloaded Hytale asset wrapper zip: ${BasicUtils.formatBytes(tmpWrapper.length())}")
 
+					validateZipFile(tmpWrapper, 'Downloaded asset wrapper')
 					atomicMoveIntoPlace(tmpWrapper, wrapper)
 				} finally {
 					deleteIfExistsQuietly(tmpWrapper, logger)
@@ -506,26 +517,15 @@ Code: ${userCode}
 					zipFile.close()
 				}
 
+				HytaleAssetCache.record(assetsZip, patch, version, assetLookupUrl)
 				logger.lifecycle("Cached extracted Hytale assets zip at ${assetsZip} (${BasicUtils.formatBytes(assetsZip.length())})")
 				return
 			} catch (Exception e) {
 				remoteFailure = e
-				logger.warn("Failed to download remote Hytale assets, trying local install fallback: ${e.message}")
-			}
-
-			logger.lifecycle("Searching local Hytale install for Assets.zip fallback...")
-
-			def localAssetsZip = resolveLocalAssetsZip(patch)
-			if (localAssetsZip != null) {
-				logger.lifecycle("Found local Hytale Assets.zip fallback: ${localAssetsZip} (${BasicUtils.formatBytes(localAssetsZip.length())})")
-				validateZipFile(localAssetsZip, "Copied Assets.zip from ${localAssetsZip}")
-				atomicCopy(localAssetsZip, assetsZip)
-				logger.lifecycle("Cached extracted Hytale assets zip at ${assetsZip}")
-				return
 			}
 
 			throw new GradleException(
-			"Failed to resolve Hytale assets from remote bundle and could not find a local Assets.zip fallback",
+			"Failed to resolve Hytale assets for ${patch}/${version}. Automatic local fallback is disabled because the launcher Assets.zip version cannot be verified. Use -Phytale_home=/path/to/Assets.zip to explicitly select matching local assets.",
 			remoteFailure
 			)
 		} finally {

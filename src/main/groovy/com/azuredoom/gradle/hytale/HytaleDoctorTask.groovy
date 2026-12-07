@@ -56,6 +56,20 @@ abstract class HytaleDoctorTask extends DefaultTask {
 		println "WRAPPER=${wrapperFile.isPresent() ? wrapperFile.get().asFile.absolutePath : ''}"
 		println "TOKEN_CACHE=${tokenCacheFile.isPresent() ? tokenCacheFile.get().asFile.absolutePath : ''}"
 		println "VINE_SERVER_FILES=" + vineServerJarFiles.files.collect { it.name }.sort().join(',')
+		if (assetsZip.isPresent()) {
+			def file = assetsZip.get().asFile
+			def info = HytaleAssetCache.metadata(file)
+			println "ASSETS_ORIGIN=${info.origin ?: 'unknown or explicit local override'}"
+			println "ASSETS_CACHED_VERSION=${info.version ?: 'unknown'}"
+			println "ASSETS_CACHED_PATCHLINE=${info.patchline ?: 'unknown'}"
+			println "ASSETS_SHA256=${file.isFile() ? HytaleAssetCache.sha256(file) : 'missing'}"
+			println "ASSETS_EXPECTED_SHA256=${info.sha256 ?: 'unknown'}"
+		}
+		vineServerJarFiles.files.sort { it.absolutePath }.each { file ->
+			println "VINE_SERVER_PATH=${file.absolutePath}"
+			println "VINE_SERVER_SHA256=${file.isFile() ? HytaleAssetCache.sha256(file) : 'missing'}"
+		}
+
 		println "VINE_IMPLEMENTATION=" + new ArrayList<>(vineImplementationDependencies.get()).sort().join(',')
 		println "VINE_COMPILE_ONLY=" + new ArrayList<>(vineCompileOnlyDependencies.get()).sort().join(',')
 		println "VINE_DECOMPILE_TARGETS=" + new ArrayList<>(vineDecompileTargetDependencies.get()).sort().join(',')

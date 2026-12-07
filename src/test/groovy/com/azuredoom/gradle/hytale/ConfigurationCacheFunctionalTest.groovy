@@ -406,7 +406,12 @@ exit 0
 				"caches/hytale-assets/${patchline}-${hytaleVersion}-Assets.zip"
 				)
 		zip.parentFile.mkdirs()
-		zip.bytes = [0x50, 0x4B, 0x03, 0x04] as byte[]
+		new java.util.zip.ZipOutputStream(zip.newOutputStream()).withCloseable { stream ->
+			stream.putNextEntry(new java.util.zip.ZipEntry('placeholder.txt'))
+			stream.write('ok'.bytes)
+			stream.closeEntry()
+		}
+		HytaleAssetCache.record(zip, patchline, hytaleVersion, 'test')
 	}
 
 	private File writeFile(String path, String content) {

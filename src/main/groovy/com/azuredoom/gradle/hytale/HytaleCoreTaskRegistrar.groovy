@@ -99,6 +99,12 @@ final class HytaleCoreTaskRegistrar {
 			delete(new File(project.gradle.gradleUserHomeDir, 'caches/hytale-assets'))
 		}
 
+		project.tasks.register('cleanHytaleCache', Delete) {
+			group = 'hytale'
+			description = 'Deletes the selected patchline/version asset bundle and metadata, preserving authentication and other versions.'
+			delete(wrapperFileProvider, assetsZipFileProvider, assetsZipFileProvider.map { HytaleAssetCache.metadataFile(it) })
+		}
+
 		project.tasks.register('cleanHytaleGlobalCache', Delete) {
 			group = 'hytale'
 			description = 'Deletes global Hytale decompile and javadoc caches from the Gradle user home.'
@@ -206,7 +212,7 @@ final class HytaleCoreTaskRegistrar {
 		}
 
 		def downloadAssetsZipTask = project.tasks.register('downloadAssetsZip', DownloadAssetsZipTask) {
-			group = null
+			group = 'hytale'
 			description = 'Downloads the authenticated Hytale asset wrapper and extracts the inner Assets.zip'
 
 			hytaleVersion.set(resolvedServerVersionProvider.orElse(ext.hytaleVersion))
@@ -217,6 +223,9 @@ final class HytaleCoreTaskRegistrar {
 			resolvedAssetsWrapper.set(project.layout.file(wrapperFileProvider))
 			resolvedAssetsZip.set(project.layout.file(assetsZipFileProvider))
 			tokenCacheFile.set(project.layout.file(tokenFileProvider))
+			refreshAssets.set(project.gradle.startParameter.refreshDependencies ||
+					project.providers.gradleProperty('refreshHytaleAssets').map { it.toBoolean() }.getOrElse(false))
+			mustRunAfter('cleanHytaleCache', 'cleanHytaleAssetsCache')
 		}
 
 		project.tasks.withType(JavaCompile).configureEach {
@@ -231,7 +240,7 @@ final class HytaleCoreTaskRegistrar {
 			group = 'hytale'
 			description = 'Prints a diagnostic summary of Hytale plugin configuration and resolution.'
 
-			hytaleVersion.set(ext.hytaleVersion)
+			hytaleVersion.set(resolvedServerVersionProvider.orElse(ext.hytaleVersion))
 			patchline.set(ext.patchline)
 			manifestFile.set(ext.manifestFile)
 			runDirectory.set(ext.runDirectory)

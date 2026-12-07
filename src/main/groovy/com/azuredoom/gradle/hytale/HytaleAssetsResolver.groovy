@@ -1,5 +1,8 @@
 package com.azuredoom.gradle.hytale
 
+import java.util.zip.ZipFile
+import org.gradle.api.GradleException
+
 final class HytaleAssetsResolver {
 	private HytaleAssetsResolver() {}
 
@@ -38,6 +41,17 @@ final class HytaleAssetsResolver {
 			it.exists() && it.isFile() && it.length() > 0
 		}
 
+		if (result != null) {
+			try {
+				new ZipFile(result).withCloseable { zip ->
+					if (!zip.entries().hasMoreElements()) {
+						throw new GradleException("Empty Assets.zip: ${result}")
+					}
+				}
+			} catch (Exception e) {
+				throw new GradleException("Invalid Assets.zip: ${result}", e)
+			}
+		}
 		return result
 	}
 

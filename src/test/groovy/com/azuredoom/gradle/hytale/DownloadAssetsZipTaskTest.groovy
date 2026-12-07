@@ -58,6 +58,7 @@ class DownloadAssetsZipTaskTest extends Specification {
 		given:
 		def task = newTask()
 		writeZip(task.resolvedAssetsZip.get().asFile, ['dummy.txt': 'ok'.bytes])
+		HytaleAssetCache.record(task.resolvedAssetsZip.get().asFile, 'release', '1.0.0', 'test')
 
 		def called = false
 		task.createHttpClientOverride = {
@@ -70,6 +71,62 @@ class DownloadAssetsZipTaskTest extends Specification {
 
 		then:
 		!called
+	}
+
+	def "cache rejects untracked or modified assets and other versions"() {
+		given:
+		def task = newTask()
+		def assets = task.resolvedAssetsZip.get().asFile
+		writeZip(assets, ['dummy.txt': 'ok'.bytes])
+
+		assert !HytaleAssetCache.matches(assets, 'release', '1.0.0')
+
+		when:
+		HytaleAssetCache.record(assets, 'release', '1.0.0', 'test')
+
+		then:
+		HytaleAssetCache.matches(assets, 'release', '1.0.0')
+		!HytaleAssetCache.matches(assets, 'prerelease', '1.0.0')
+		!HytaleAssetCache.matches(assets, 'release', '1.0.1')
+
+		when:
+		writeZip(assets, ['dummy.txt': 'no'.bytes])
+
+		then:
+		!HytaleAssetCache.matches(assets, 'release', '1.0.0')
+	}
+
+	def "forced refresh bypasses verified cache"() {
+		given:
+		def task = newTask()
+		def assets = task.resolvedAssetsZip.get().asFile
+		writeZip(assets, ['dummy.txt': 'ok'.bytes])
+		HytaleAssetCache.record(assets, 'release', '1.0.0', 'test')
+		task.refreshAssets.set(true)
+		task.createHttpClientOverride = { throw new IllegalStateException('download attempted') }
+
+		when:
+		task.download()
+
+		then:
+		thrown(IllegalStateException)
+		!HytaleAssetCache.metadataFile(assets).exists()
+	}
+
+	def "explicit local override bypasses cache without copying it"() {
+		given:
+		def task = newTask()
+		def local = tempDir.resolve('local-Assets.zip').toFile()
+		writeZip(local, ['dummy.txt': 'ok'.bytes])
+		task.hytaleHomeOverride.set(local.absolutePath)
+		task.createHttpClientOverride = { throw new IllegalStateException('unexpected download') }
+
+		when:
+		task.download()
+
+		then:
+		!task.resolvedAssetsZip.get().asFile.exists()
+		local.exists()
 	}
 
 	def "refresh token success downloads wrapper and extracts Assets zip"() {
@@ -114,9 +171,11 @@ class DownloadAssetsZipTaskTest extends Specification {
 		task.resolvedAssetsZip.get().asFile.exists()
 		new ZipFile(task.resolvedAssetsZip.get().asFile).entries().hasMoreElements()
 		task.tokenCacheFile.get().asFile.text.contains('refresh-2')
+		HytaleAssetCache.matches(task.resolvedAssetsZip.get().asFile, 'release', '1.0.0')
+		HytaleAssetCache.metadata(task.resolvedAssetsZip.get().asFile).origin == 'https://account.example.test/game-assets/builds/release/1.0.0.zip'
 	}
 
-	def "remote failure falls back to local assets zip"() {
+	def "remote failure rejects unverified local assets zip"() {
 		given:
 		def task = newTask()
 
@@ -153,8 +212,9 @@ class DownloadAssetsZipTaskTest extends Specification {
 		task.download()
 
 		then:
-		task.resolvedAssetsZip.get().asFile.exists()
-		task.resolvedAssetsZip.get().asFile.length() > 0
+		def ex = thrown(GradleException)
+		ex.message.contains('Automatic local fallback is disabled')
+		!task.resolvedAssetsZip.get().asFile.exists()
 
 		cleanup:
 		if (originalUserHome != null) {
@@ -169,7 +229,7 @@ class DownloadAssetsZipTaskTest extends Specification {
 		def task = newTask()
 		def wrapper = tempDir.resolve('bad-wrapper.jar').toFile()
 		writeZip(wrapper, ['not-assets.txt': 'oops'.bytes])
-		task.hytaleHomeOverride.set(tempDir.resolve('no-local-hytale').toString())
+		task.hytaleHomeOverride.set('')
 
 		task.startDeviceFlowOverride = { HttpClient client, JsonSlurper json, String oauthBaseUrl ->
 			[access_token: 'access-1', refresh_token: 'refresh-1']
@@ -197,8 +257,27 @@ class DownloadAssetsZipTaskTest extends Specification {
 
 		then:
 		def ex = thrown(GradleException)
-		ex.message.contains('Failed to resolve Hytale assets')
+		ex.message.contains('Automatic local fallback is disabled')
+		ex.cause != null
 		ex.cause.message.contains('Wrapper did not contain Assets.zip')
+		!task.resolvedAssetsZip.get().asFile.exists()
+	}
+
+	def "fails when explicit local override does not contain Assets zip"() {
+		given:
+		def task = newTask()
+		task.hytaleHomeOverride.set(tempDir.resolve('no-local-hytale').toString())
+		task.createHttpClientOverride = {
+			throw new IllegalStateException('unexpected download')
+		}
+
+		when:
+		task.download()
+
+		then:
+		def ex = thrown(GradleException)
+		ex.message.contains('Explicit hytale_home override does not contain Assets.zip')
+		!task.resolvedAssetsZip.get().asFile.exists()
 	}
 
 	private static HttpClient fakeHttpClient(Closure sendImpl) {

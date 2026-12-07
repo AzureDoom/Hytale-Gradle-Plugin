@@ -62,6 +62,7 @@ For debugging and hot swap:
 | `updatePluginManifest`           | Regenerate `manifest.json`                     |
 | `hytaleDoctor`                   | Diagnose project, asset, and dependency issues |
 | `hytaleJvmDoctor`                | Diagnose debug and hot-swap support            |
+| `cleanHytaleCache`               | Remove cached assets for the selected version  |
 
 ## Documentation
 
