@@ -60,6 +60,8 @@ abstract class HytaleDoctorTask extends DefaultTask {
 			def file = assetsZip.get().asFile
 			def info = HytaleAssetCache.metadata(file)
 			println "ASSETS_ORIGIN=${info.origin ?: 'unknown or explicit local override'}"
+			println "ASSETS_SOURCE=${info.source ?: (info.origin ? 'remote (legacy metadata)' : 'unknown')}"
+			println "ASSETS_VERSION_UNVERIFIED=${info.source in ['local', 'legacy'] || !info.origin}"
 			println "ASSETS_CACHED_VERSION=${info.version ?: 'unknown'}"
 			println "ASSETS_CACHED_PATCHLINE=${info.patchline ?: 'unknown'}"
 			println "ASSETS_SHA256=${file.isFile() ? HytaleAssetCache.sha256(file) : 'missing'}"

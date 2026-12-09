@@ -1,5 +1,6 @@
 package com.azuredoom.gradle.hytale
 
+import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import org.gradle.api.GradleException
 import org.gradle.testfixtures.ProjectBuilder
@@ -34,6 +35,8 @@ class DownloadAssetsZipTaskTest extends Specification {
 		def project = ProjectBuilder.builder().withProjectDir(tempDir.toFile()).build()
 		def task = project.tasks.register('downloadAssetsZip', DownloadAssetsZipTask).get()
 		task.hytaleVersion.set('1.0.0')
+		task.allowLocalFallback.set(false)
+		task.retryDelayOverride = { int attempt -> }
 		task.patchline.set('release')
 		task.oauthBaseUrl.set('https://oauth.example.test')
 		task.accountBaseUrl.set('https://account.example.test')
@@ -110,7 +113,7 @@ class DownloadAssetsZipTaskTest extends Specification {
 
 		then:
 		thrown(IllegalStateException)
-		!HytaleAssetCache.metadataFile(assets).exists()
+		HytaleAssetCache.matches(assets, 'release', '1.0.0')
 	}
 
 	def "explicit local override bypasses cache without copying it"() {
@@ -144,6 +147,9 @@ class DownloadAssetsZipTaskTest extends Specification {
 			[access_token: 'access-1', refresh_token: 'refresh-2']
 		}
 		task.getJsonOverride = { HttpClient client, String url, String bearerToken ->
+			if (url.contains('/game-assets/version/')) {
+				return [statusCode: { -> 404 }] as HttpResponse<String>
+			}
 			fakeJsonResponse('{"url":"https://download.example.test/wrapper.jar"}')
 		}
 		task.atomicCopyOverride = { File from, File to ->
@@ -175,11 +181,12 @@ class DownloadAssetsZipTaskTest extends Specification {
 		HytaleAssetCache.metadata(task.resolvedAssetsZip.get().asFile).origin == 'https://account.example.test/game-assets/builds/release/1.0.0.zip'
 	}
 
-	def "remote failure rejects unverified local assets zip"() {
+	def "remote failure honors local fallback configuration"() {
 		given:
 		def task = newTask()
 
 		task.hytaleHomeOverride.set('')
+		task.allowLocalFallback.set(allowed)
 
 		def originalUserHome = System.getProperty('user.home')
 		System.setProperty('user.home', tempDir.toString())
@@ -209,12 +216,21 @@ class DownloadAssetsZipTaskTest extends Specification {
 		} as Closure)
 
 		when:
-		task.download()
+		def failure = null
+		try {
+			task.download()
+		} catch (GradleException e) {
+			failure = e
+		}
 
 		then:
-		def ex = thrown(GradleException)
-		ex.message.contains('Automatic local fallback is disabled')
-		!task.resolvedAssetsZip.get().asFile.exists()
+		def assets = task.resolvedAssetsZip.get().asFile
+		(failure == null) == allowed
+		assets.exists() == allowed
+		!HytaleAssetCache.matches(assets, 'release', '1.0.0')
+		!allowed || HytaleAssetCache.integrityMatches(assets, 'release', '1.0.0')
+		!allowed || HytaleAssetCache.metadata(assets).source == 'local'
+		allowed || failure?.message?.contains('Automatic local fallback is disabled')
 
 		cleanup:
 		if (originalUserHome != null) {
@@ -222,6 +238,9 @@ class DownloadAssetsZipTaskTest extends Specification {
 		} else {
 			System.clearProperty('user.home')
 		}
+
+		where:
+		allowed << [true, false]
 	}
 
 	def "fails when wrapper does not contain Assets zip"() {
@@ -235,6 +254,9 @@ class DownloadAssetsZipTaskTest extends Specification {
 			[access_token: 'access-1', refresh_token: 'refresh-1']
 		}
 		task.getJsonOverride = { HttpClient client, String url, String bearerToken ->
+			if (url.contains('/game-assets/version/')) {
+				return [statusCode: { -> 404 }] as HttpResponse<String>
+			}
 			fakeJsonResponse('{"url":"https://download.example.test/wrapper.jar"}')
 		}
 		task.createHttpClientOverride = {
@@ -278,6 +300,250 @@ class DownloadAssetsZipTaskTest extends Specification {
 		def ex = thrown(GradleException)
 		ex.message.contains('Explicit hytale_home override does not contain Assets.zip')
 		!task.resolvedAssetsZip.get().asFile.exists()
+	}
+
+	def "reports HTTP error from asset wrapper endpoint without caching it"() {
+		given:
+		def task = newTask()
+		task.hytaleHomeOverride.set('')
+		task.startDeviceFlowOverride = { HttpClient client, JsonSlurper json, String oauthBaseUrl ->
+			[access_token: 'access-1', refresh_token: 'refresh-1']
+		}
+		task.getJsonOverride = { HttpClient client, String url, String bearerToken ->
+			if (url.contains('/game-assets/version/')) {
+				return [statusCode: { -> 404 }] as HttpResponse<String>
+			}
+			fakeJsonResponse('{"url":"https://download.example.test/wrapper.jar"}')
+		}
+		task.createHttpClientOverride = {
+			fakeHttpClient { req, handler ->
+				def tmpFile = task.tempDownloadFileFor(task.resolvedAssetsWrapper.get().asFile)
+				tmpFile.parentFile.mkdirs()
+				tmpFile.text = 'Access denied'
+				[statusCode: { -> 403 }] as HttpResponse<File>
+			}
+		}
+
+		when:
+		task.download()
+
+		then:
+		def ex = thrown(GradleException)
+		ex.message.contains('Asset wrapper download failed with HTTP 403')
+		!task.resolvedAssetsZip.get().asFile.exists()
+		!task.resolvedAssetsWrapper.get().asFile.exists()
+	}
+
+	def "retries failed wrapper with fresh lookup and alternate patchline"() {
+		given:
+		def task = newTask()
+		task.patchline.set('prerelease')
+		def inner = tempDir.resolve('inner.zip').toFile()
+		def wrapper = tempDir.resolve('good.jar').toFile()
+		writeZip(inner, ['asset.txt': 'hello'.bytes])
+		writeZip(wrapper, ['Assets.zip': inner.bytes])
+		def lookups = []
+		def downloads = []
+		task.startDeviceFlowOverride = { client, json, oauth ->
+			[access_token: 'access-1', refresh_token: 'refresh-1']
+		}
+		task.getJsonOverride = { client, url, token ->
+			if (url.contains('/game-assets/version/')) {
+				return [statusCode: { -> 404 }] as HttpResponse<String>
+			}
+			lookups << url
+			if (url.contains('/prerelease/')) {
+				return [statusCode: { -> 403 }] as HttpResponse<String>
+			}
+			fakeJsonResponse("{\"url\":\"https://download.example.test/wrapper-${lookups.size()}.jar\"}")
+		}
+		task.createHttpClientOverride = {
+			fakeHttpClient { req, handler ->
+				downloads << req.uri().toString()
+				def target = task.tempDownloadFileFor(task.resolvedAssetsWrapper.get().asFile)
+				target.parentFile.mkdirs()
+				if (downloads.size() == 1) {
+					target.text = 'Not found'
+					return [statusCode: { -> 404 }] as HttpResponse<File>
+				}
+				Files.copy(wrapper.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+				[statusCode: { -> 200 }] as HttpResponse<File>
+			}
+		}
+
+		when:
+		task.download()
+
+		then:
+		lookups.size() == 3
+		downloads == ['https://download.example.test/wrapper-1.jar', 'https://download.example.test/wrapper-3.jar']
+		HytaleAssetCache.matches(task.resolvedAssetsZip.get().asFile, 'prerelease', '1.0.0')
+	}
+
+	def "failed refresh preserves verified cache and stops after three attempts"() {
+		given:
+		def task = newTask()
+		def assets = task.resolvedAssetsZip.get().asFile
+		def wrapper = task.resolvedAssetsWrapper.get().asFile
+		writeZip(assets, ['asset.txt': 'old'.bytes])
+		writeZip(wrapper, ['Assets.zip': assets.bytes])
+		def oldHash = HytaleAssetCache.sha256(wrapper)
+		HytaleAssetCache.record(assets, 'release', '1.0.0', 'old')
+		task.refreshAssets.set(true)
+		int attempts = 0
+		def delays = []
+		task.retryDelayOverride = { int attempt -> delays << attempt }
+		task.startDeviceFlowOverride = { client, json, oauth -> [access_token: 'access-1'] }
+		task.getJsonOverride = { client, url, token ->
+			if (url.contains('/game-assets/version/')) {
+				return [statusCode: { -> 404 }] as HttpResponse<String>
+			}
+			attempts++
+			fakeJsonResponse('{"url":"https://download.example.test/wrapper.jar"}')
+		}
+		task.createHttpClientOverride = {
+			fakeHttpClient { req, handler ->
+				def target = task.tempDownloadFileFor(wrapper)
+				target.parentFile.mkdirs()
+				target.text = 'Unavailable'
+				[statusCode: { -> 503 }] as HttpResponse<File>
+			}
+		}
+
+		when:
+		task.download()
+
+		then:
+		def ex = thrown(GradleException)
+		ex.message.contains('HTTP 503')
+		attempts == 3
+		delays == [1, 2]
+		HytaleAssetCache.matches(assets, 'release', '1.0.0')
+		HytaleAssetCache.metadata(assets).origin == 'old'
+		HytaleAssetCache.sha256(wrapper) == oldHash
+		!task.tempDownloadFileFor(wrapper).exists()
+	}
+
+	def "legacy assets are recovered only as unverified fallback"() {
+		given:
+		def task = newTask()
+		task.allowLocalFallback.set(true)
+		def assets = task.resolvedAssetsZip.get().asFile
+		writeZip(assets, ['asset.txt': 'legacy'.bytes])
+		def originalUserHome = System.getProperty('user.home')
+		System.setProperty('user.home', tempDir.toString())
+
+		when:
+		def recovered = task.recoverLocalAssets(assets, 'release', '1.0.0')
+
+		then:
+		recovered
+		HytaleAssetCache.integrityMatches(assets, 'release', '1.0.0')
+		!HytaleAssetCache.matches(assets, 'release', '1.0.0')
+		HytaleAssetCache.metadata(assets).source == 'legacy'
+
+		cleanup:
+		System.setProperty('user.home', originalUserHome)
+	}
+
+	def "manifest resolution uses the advertised archive and validates its checksum"() {
+		given:
+		def task = newTask()
+		def wrapper = tempDir.resolve('manifest-wrapper.jar').toFile()
+		def inner = tempDir.resolve('manifest-inner.zip').toFile()
+		writeZip(inner, ['asset.txt': 'hello'.bytes])
+		writeZip(wrapper, ['Assets.zip': inner.bytes])
+		def expectedHash = validChecksum ? HytaleAssetCache.sha256(wrapper) : '0' * 64
+		def requests = []
+		def downloads = []
+		def manifestLookup = 'https://account.example.test/game-assets/version/release.json'
+		def manifestUrl = 'https://download.example.test/manifest.json?signature=manifest'
+		def archiveLookup = 'https://account.example.test/game-assets/packages/actual-build.zip'
+		def archiveUrl = 'https://download.example.test/actual-build.zip?signature=archive'
+		task.startDeviceFlowOverride = { client, json, oauth -> [access_token: 'access-1'] }
+		task.getJsonOverride = { client, url, token ->
+			requests << [url, token]
+			if (url == manifestLookup) {
+				return fakeJsonResponse(JsonOutput.toJson([url: manifestUrl]))
+			}
+			if (url == manifestUrl) {
+				return fakeJsonResponse(JsonOutput.toJson([version: '1.0.0', download_url: 'packages/actual-build.zip', sha256: expectedHash]))
+			}
+			assert url == archiveLookup
+			return fakeJsonResponse(JsonOutput.toJson([url: archiveUrl]))
+		}
+		task.createHttpClientOverride = {
+			fakeHttpClient { req, handler ->
+				downloads << req.uri().toString()
+				assert !req.headers().firstValue('Authorization').present
+				def target = task.tempDownloadFileFor(task.resolvedAssetsWrapper.get().asFile)
+				target.parentFile.mkdirs()
+				Files.copy(wrapper.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+				[statusCode: { -> 200 }] as HttpResponse<File>
+			}
+		}
+
+		when:
+		GradleException failure = null
+		try {
+			task.download()
+		} catch (GradleException e) {
+			failure = e
+		}
+
+		then:
+		requests == [[manifestLookup, 'access-1'], [manifestUrl, null], [archiveLookup, 'access-1']] * (validChecksum ? 1 : 3)
+		downloads == [archiveUrl] * (validChecksum ? 1 : 3)
+		(failure == null) == validChecksum
+		validChecksum || failure.message.contains('SHA-256 does not match Hytale manifest')
+		task.resolvedAssetsZip.get().asFile.exists() == validChecksum
+		task.resolvedAssetsWrapper.get().asFile.exists() == validChecksum
+		!validChecksum || HytaleAssetCache.metadata(task.resolvedAssetsZip.get().asFile).origin == archiveLookup
+
+		where:
+		validChecksum << [true, false]
+	}
+
+	def "manifest version mismatch uses exact requested historical build"() {
+		given:
+		def task = newTask()
+		def wrapper = tempDir.resolve('historical-wrapper.jar').toFile()
+		def inner = tempDir.resolve('historical-inner.zip').toFile()
+		writeZip(inner, ['asset.txt': 'historical'.bytes])
+		writeZip(wrapper, ['Assets.zip': inner.bytes])
+		def manifestLookup = 'https://account.example.test/game-assets/version/release.json'
+		def manifestUrl = 'https://download.example.test/manifest.json'
+		def historicalLookup = 'https://account.example.test/game-assets/builds/release/1.0.0.zip'
+		def historicalUrl = 'https://download.example.test/historical.zip'
+		def requests = []
+		task.startDeviceFlowOverride = { client, json, oauth -> [access_token: 'access-1'] }
+		task.getJsonOverride = { client, url, token ->
+			requests << [url, token]
+			if (url == manifestLookup) {
+				return fakeJsonResponse(JsonOutput.toJson([url: manifestUrl]))
+			}
+			if (url == manifestUrl) {
+				return fakeJsonResponse('{"version":"2.0.0","download_url":"packages/newer.zip","sha256":"unused"}')
+			}
+			assert url == historicalLookup
+			return fakeJsonResponse(JsonOutput.toJson([url: historicalUrl]))
+		}
+		task.createHttpClientOverride = {
+			fakeHttpClient { req, handler ->
+				assert req.uri().toString() == historicalUrl
+				def target = task.tempDownloadFileFor(task.resolvedAssetsWrapper.get().asFile)
+				target.parentFile.mkdirs()
+				Files.copy(wrapper.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+				[statusCode: { -> 200 }] as HttpResponse<File>
+			}
+		}
+
+		when:
+		task.download()
+
+		then:
+		requests == [[manifestLookup, 'access-1'], [manifestUrl, null], [historicalLookup, 'access-1']]
+		HytaleAssetCache.metadata(task.resolvedAssetsZip.get().asFile).origin == historicalLookup
 	}
 
 	private static HttpClient fakeHttpClient(Closure sendImpl) {

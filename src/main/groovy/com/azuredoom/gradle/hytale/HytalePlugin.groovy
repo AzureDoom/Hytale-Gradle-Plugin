@@ -104,7 +104,7 @@ class HytalePlugin implements Plugin<Project> {
 			new File(assetsCacheDir, "${ext.patchline.get()}-${version}-Assets.zip")
 		}
 		def tokenFileProvider = project.providers.provider {
-			new File(authCacheDir, 'tokens.json')
+			new File(authCacheDir, 'downloader-tokens.json')
 		}
 
 		def prepareDecompiledSourcesForIde = HytaleIdeSourceConfigurer.register(

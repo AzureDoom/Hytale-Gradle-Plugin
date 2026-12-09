@@ -40,13 +40,15 @@ abstract class DownloadAssetsZipTask extends DefaultTask {
 	@Optional
 	abstract Property<String> getHytaleHomeOverride()
 
-	@OutputFile abstract RegularFileProperty getResolvedAssetsZip()
-	@OutputFile abstract RegularFileProperty getResolvedAssetsWrapper()
+	@Internal abstract RegularFileProperty getResolvedAssetsZip()
+	@Internal abstract RegularFileProperty getResolvedAssetsWrapper()
 	@Internal abstract RegularFileProperty getTokenCacheFile()
 	@Input abstract Property<Boolean> getRefreshAssets()
+	@Input abstract Property<Boolean> getAllowLocalFallback()
 
 	DownloadAssetsZipTask() {
 		refreshAssets.convention(false)
+		allowLocalFallback.convention(true)
 		outputs.upToDateWhen { false }
 	}
 
@@ -64,6 +66,22 @@ abstract class DownloadAssetsZipTask extends DefaultTask {
 
 	@Internal
 	transient Closure<Void> atomicCopyOverride
+
+	@Internal
+	transient Closure<Void> retryDelayOverride
+
+	protected void waitForRetry(int attempt) {
+		if (retryDelayOverride != null) {
+			retryDelayOverride.call(attempt)
+			return
+		}
+		Thread.sleep(2000L * attempt)
+	}
+
+	private static boolean retryableStatus(int status, boolean wrapper) {
+		return status == 408 || status == 404 || status == 429 ||
+				(status >= 500 && status <= 599) || (wrapper && status == 403)
+	}
 
 	protected HttpClient createHttpClient() {
 		if (createHttpClientOverride != null) {
@@ -100,7 +118,7 @@ abstract class DownloadAssetsZipTask extends DefaultTask {
 		}
 
 		def response = postForm(client, "${oauthBaseUrl}/oauth2/token", [
-			client_id    : 'hytale-server',
+			client_id    : 'hytale-downloader',
 			grant_type   : 'refresh_token',
 			refresh_token: tokens.refresh_token
 		])
@@ -120,8 +138,8 @@ abstract class DownloadAssetsZipTask extends DefaultTask {
 		}
 
 		def deviceResp = postForm(client, "${oauthBaseUrl}/oauth2/device/auth", [
-			client_id: 'hytale-server',
-			scope    : 'openid offline auth:server'
+			client_id: 'hytale-downloader',
+			scope    : 'auth:downloader'
 		])
 		if (deviceResp.statusCode() < 200 || deviceResp.statusCode() >= 300) {
 			throw new GradleException("Device auth start failed with HTTP ${deviceResp.statusCode()}")
@@ -157,7 +175,7 @@ Code: ${userCode}
 		while (System.currentTimeMillis() < deadline) {
 			try {
 				def tokenResp = postForm(client, "${oauthBaseUrl}/oauth2/token", [
-					client_id  : 'hytale-server',
+					client_id  : 'hytale-downloader',
 					device_code: deviceCode,
 					grant_type : 'urn:ietf:params:oauth:grant-type:device_code'
 				])
@@ -201,10 +219,65 @@ Code: ${userCode}
 				.uri(URI.create(url))
 				.timeout(Duration.ofSeconds(60))
 				.GET()
-				.header('Authorization', "Bearer ${bearerToken}")
-				.build()
+		if (bearerToken != null) {
+			request.header('Authorization', "Bearer ${bearerToken}")
+		}
+		client.send(request.build(), HttpResponse.BodyHandlers.ofString())
+	}
 
-		client.send(request, HttpResponse.BodyHandlers.ofString())
+	private static String signedDownloadUrl(JsonSlurper json, HttpResponse<String> response) {
+		def value = json.parseText(response.body()).url?.toString()
+		if (!value) {
+			throw new GradleException('Asset lookup did not return a signed URL')
+		}
+		URI uri
+		try {
+			uri = URI.create(value)
+		} catch (IllegalArgumentException ignored) {
+			throw new GradleException('Asset lookup returned an invalid signed URL')
+		}
+		if (!'https'.equalsIgnoreCase(uri.scheme) || !uri.host || uri.userInfo || uri.fragment) {
+			throw new GradleException('Asset lookup returned an invalid HTTPS signed URL')
+		}
+		return value
+	}
+
+	private Map resolveAssetManifest(HttpClient client, JsonSlurper json, String account, String remotePatchline, String version, String token) {
+		String manifestLookup = "${account}/game-assets/version/${remotePatchline}.json"
+		logger.lifecycle("Trying Hytale asset manifest lookup: ${manifestLookup}")
+		def lookup = getJson(client, manifestLookup, token)
+		int status = lookup.statusCode()
+		if (status == 403 || status == 404) {
+			logger.lifecycle("Asset manifest lookup returned HTTP ${status}; trying exact-version build lookup")
+			return null
+		}
+		if (status < 200 || status >= 300) {
+			throw new GradleException("Asset manifest lookup failed with HTTP ${status}")
+		}
+		def response = getJson(client, signedDownloadUrl(json, lookup), null)
+		status = response.statusCode()
+		if (status < 200 || status >= 300) {
+			throw new GradleException("Signed asset manifest download failed with HTTP ${status}")
+		}
+		def manifest = json.parseText(response.body())
+		String manifestVersion = manifest.version?.toString()
+		if (!manifestVersion) {
+			throw new GradleException('Asset manifest did not contain a version')
+		}
+		if (manifestVersion != version) {
+			logger.lifecycle("Hytale asset manifest advertises a different version; trying exact-version build lookup for ${version}")
+			return null
+		}
+		String archivePath = manifest.download_url?.toString()
+		String checksum = manifest.sha256?.toString()
+		if (!archivePath || !(archivePath ==~ /[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*/) || archivePath.split('/').any { it == '.' || it == '..' }) {
+			throw new GradleException('Asset manifest did not contain a valid relative archive path')
+		}
+		if (!checksum || !(checksum ==~ /[0-9a-fA-F]{64}/)) {
+			throw new GradleException('Asset manifest did not contain a valid SHA-256 checksum')
+		}
+		logger.lifecycle("Resolved Hytale asset manifest for ${remotePatchline}/${version}")
+		return [lookupUrl: "${account}/game-assets/${archivePath}".toString(), sha256: checksum.toLowerCase(Locale.ROOT)]
 	}
 
 	protected static void validateZipFile(File zipPath, String description) {
@@ -336,6 +409,58 @@ Code: ${userCode}
 		return null
 	}
 
+
+	protected boolean recoverLocalAssets(File assetsZip, String patch, String version) {
+		if (!allowLocalFallback.get()) {
+			return false
+		}
+		if (HytaleAssetCache.matches(assetsZip, patch, version)) {
+			return false
+		}
+		logger.lifecycle('Searching local Hytale install for Assets.zip fallback...')
+		def temporary = tempDownloadFileFor(assetsZip)
+		try {
+			def local = resolveLocalAssetsZip(patch)
+			if (local != null) {
+				if (local.canonicalFile != assetsZip.canonicalFile) {
+					atomicCopy(local, temporary)
+					validateZipFile(temporary, 'Local Assets.zip fallback')
+					HytaleAssetCache.record(temporary, patch, version, local.absolutePath, 'local')
+					atomicMoveIntoPlace(temporary, assetsZip)
+					atomicMoveIntoPlace(HytaleAssetCache.metadataFile(temporary), HytaleAssetCache.metadataFile(assetsZip))
+				} else {
+					validateZipFile(assetsZip, 'Local Assets.zip fallback')
+					HytaleAssetCache.record(assetsZip, patch, version, local.absolutePath, 'local')
+				}
+				logger.warn("Using local Hytale assets fallback for ${patch}/${version}; actual asset version is unverified: ${local}")
+				return true
+			}
+		} catch (Exception e) {
+			logger.warn("Local Hytale asset fallback failed (${e.class.simpleName})")
+		} finally {
+			deleteIfExistsQuietly(temporary, logger)
+			deleteIfExistsQuietly(HytaleAssetCache.metadataFile(temporary), logger)
+		}
+		if (!refreshAssets.get()) {
+			def info = HytaleAssetCache.metadata(assetsZip)
+			if (info.source in ['local', 'legacy'] && HytaleAssetCache.integrityMatches(assetsZip, patch, version)) {
+				logger.warn("Using cached ${info.source} Hytale assets for ${patch}/${version}; actual asset version is unverified")
+				return true
+			}
+			if (assetsZip.isFile() && !HytaleAssetCache.metadataFile(assetsZip).exists()) {
+				try {
+					validateZipFile(assetsZip, 'Legacy cached Assets.zip')
+					HytaleAssetCache.record(assetsZip, patch, version, assetsZip.absolutePath, 'legacy')
+					logger.warn("Using legacy cached Hytale assets for ${patch}/${version}; actual asset version is unverified")
+					return true
+				} catch (Exception e) {
+					logger.warn("Legacy asset cache recovery failed (${e.class.simpleName})")
+				}
+			}
+		}
+		return false
+	}
+
 	@TaskAction
 	void download() {
 		def version = hytaleVersion.get()
@@ -369,7 +494,6 @@ Code: ${userCode}
 			return
 		}
 		logger.lifecycle("Refreshing Hytale asset cache for ${patch}/${version}")
-		Files.deleteIfExists(HytaleAssetCache.metadataFile(assetsZip).toPath())
 
 		def json = new JsonSlurper()
 
@@ -403,131 +527,108 @@ Code: ${userCode}
 			}
 
 			Exception remoteFailure = null
-			try {
-				def remotePatchlines = patch == 'prerelease'
-						? ['prerelease', 'pre-release']
-						: [patch]
+			def remotePatchlines = patch in ['prerelease', 'pre-release'] ? ['pre-release', 'prerelease'] : [patch]
+			def eligible = new ArrayList<String>(remotePatchlines)
+			def tmpWrapper = tempDownloadFileFor(wrapper)
+			def tmpAssetsZip = tempDownloadFileFor(assetsZip)
+			String successfulLookup = null
+			String knownManifestChecksum = null
 
-				HttpResponse<String> assetLookupResp = null
-				String assetLookupUrl = null
-				Exception lastLookupFailure = null
-
-				for (String remotePatchline : remotePatchlines) {
-					assetLookupUrl = "${account}/game-assets/builds/${remotePatchline}/${version}.zip"
-
-					logger.lifecycle("Trying Hytale asset lookup URL: ${assetLookupUrl}")
-
-					try {
-						def response = getJson(
-								client,
-								assetLookupUrl,
-								activeTokens.access_token as String
-								)
-
-						if (response.statusCode() >= 200 && response.statusCode() < 300) {
-							assetLookupResp = response
-							break
-						}
-
-						logger.lifecycle(
-								"Asset lookup returned HTTP ${response.statusCode()} " +
-								"for remote patchline '${remotePatchline}'"
-								)
-
-						lastLookupFailure = new GradleException(
-								"Asset bundle lookup failed with HTTP ${response.statusCode()} " +
-								"from ${assetLookupUrl}"
-								)
-					} catch (Exception e) {
-						lastLookupFailure = e
-						logger.lifecycle(
-								"Asset lookup failed for remote patchline " +
-								"'${remotePatchline}': ${e.message}"
-								)
-					}
+			for (int attempt = 1; attempt <= 3 && !eligible.isEmpty(); attempt++) {
+				if (attempt > 1) {
+					logger.lifecycle("Retrying Hytale asset download (attempt ${attempt}/3) with fresh lookup URLs")
+					waitForRetry(attempt - 1)
 				}
-
-				if (assetLookupResp == null) {
-					throw lastLookupFailure ?: new GradleException(
-					"Asset lookup failed for patchline aliases ${remotePatchlines}"
-					)
-				}
-
-				def assetLookup = json.parseText(assetLookupResp.body())
-				def bundleUrl = assetLookup.url?.toString()
-				if (!bundleUrl) {
-					throw new GradleException('Asset bundle lookup did not return a download url')
-				}
-
-				def tmpWrapper = tempDownloadFileFor(wrapper)
-				deleteIfExistsQuietly(tmpWrapper, logger)
-
-				logger.lifecycle("Downloading Hytale asset wrapper zip. This may take a while...")
-				try {
-					def downloadResp = client.send(
-							HttpRequest.newBuilder()
-							.uri(URI.create(bundleUrl))
-							.timeout(Duration.ofMinutes(30))
-							.GET()
-							.build(),
-							progressFileBodyHandler(tmpWrapper, 'Downloading Hytale asset wrapper zip', 5000L)
-							)
-
-					if (downloadResp.statusCode() < 200 || downloadResp.statusCode() >= 300) {
-						throw new GradleException("Asset wrapper download failed with HTTP ${downloadResp.statusCode()}")
-					}
-
-					if (!tmpWrapper.exists() || tmpWrapper.length() == 0) {
-						throw new GradleException('Downloaded asset wrapper is empty')
-					}
-
-					logger.lifecycle("Downloaded Hytale asset wrapper zip: ${BasicUtils.formatBytes(tmpWrapper.length())}")
-
-					validateZipFile(tmpWrapper, 'Downloaded asset wrapper')
-					atomicMoveIntoPlace(tmpWrapper, wrapper)
-				} finally {
+				for (String remotePatchline : new ArrayList<String>(eligible)) {
+					String lookupUrl = "${account}/game-assets/builds/${remotePatchline}/${version}.zip"
 					deleteIfExistsQuietly(tmpWrapper, logger)
-				}
-
-				logger.lifecycle("Extracting Assets.zip from downloaded wrapper...")
-
-				def zipFile = new ZipFile(wrapper)
-				try {
-					def innerEntry = zipFile.getEntry('Assets.zip')
-					if (innerEntry == null) {
-						def sample = zipFile.entries().toList().take(20)*.name
-						throw new GradleException("Wrapper did not contain Assets.zip. Found entries: ${sample}")
-					}
-
-					def tmpAssetsZip = tempDownloadFileFor(assetsZip)
 					deleteIfExistsQuietly(tmpAssetsZip, logger)
 					try {
-						tmpAssetsZip.withOutputStream { os ->
-							zipFile.getInputStream(innerEntry).withStream { ins -> os << ins }
+						def manifest = resolveAssetManifest(client, json, account, remotePatchline, version, activeTokens.access_token as String)
+						if (manifest != null) {
+							lookupUrl = manifest.lookupUrl
+							knownManifestChecksum = manifest.sha256
 						}
-
-						logger.lifecycle("Validating extracted Assets.zip...")
+						logger.lifecycle("Trying Hytale asset lookup URL: ${lookupUrl}")
+						def lookup = getJson(client, lookupUrl, activeTokens.access_token as String)
+						int lookupStatus = lookup.statusCode()
+						if (lookupStatus < 200 || lookupStatus >= 300) {
+							if (!retryableStatus(lookupStatus, false)) {
+								eligible.remove(remotePatchline)
+							}
+							throw new GradleException("Asset bundle lookup failed with HTTP ${lookupStatus} for remote patchline '${remotePatchline}'")
+						}
+						def bundleUrl = signedDownloadUrl(json, lookup)
+						logger.lifecycle('Downloading Hytale asset wrapper zip. This may take a while...')
+						def response = client.send(
+								HttpRequest.newBuilder().uri(URI.create(bundleUrl))
+								.timeout(Duration.ofMinutes(30)).GET().build(),
+								progressFileBodyHandler(tmpWrapper, 'Downloading Hytale asset wrapper zip', 5000L))
+						int status = response.statusCode()
+						if (status < 200 || status >= 300) {
+							if (!retryableStatus(status, true)) {
+								eligible.remove(remotePatchline)
+							}
+							throw new GradleException("Asset wrapper download failed with HTTP ${status} (${tmpWrapper.length()} bytes received). Verify pre-release asset access and retry with a fresh download URL.")
+						}
+						try {
+							validateZipFile(tmpWrapper, 'Downloaded asset wrapper')
+						} catch (Exception ignored) {
+							throw new GradleException("Asset wrapper endpoint returned HTTP ${status} but the ${tmpWrapper.length()}-byte response is not a valid non-empty ZIP")
+						}
+						if (knownManifestChecksum != null) {
+							logger.lifecycle('Validating Hytale asset wrapper against manifest SHA-256...')
+							if (HytaleAssetCache.sha256(tmpWrapper) != knownManifestChecksum) {
+								throw new GradleException('Downloaded asset wrapper SHA-256 does not match Hytale manifest')
+							}
+						}
+						logger.lifecycle('Extracting Assets.zip from downloaded wrapper...')
+						new ZipFile(tmpWrapper).withCloseable { zipFile ->
+							def innerEntry = zipFile.getEntry('Assets.zip')
+							if (innerEntry == null) {
+								throw new GradleException('Wrapper did not contain Assets.zip')
+							}
+							tmpAssetsZip.withOutputStream { os ->
+								zipFile.getInputStream(innerEntry).withStream { ins -> os << ins }
+							}
+						}
 						validateZipFile(tmpAssetsZip, 'Extracted Assets.zip')
-
-						atomicMoveIntoPlace(tmpAssetsZip, assetsZip)
-					} finally {
-						deleteIfExistsQuietly(tmpAssetsZip, logger)
+						successfulLookup = lookupUrl
+						break
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt()
+						throw e
+					} catch (Exception e) {
+						remoteFailure = e instanceof GradleException ? e : new GradleException("Asset request or extraction failed (${e.class.simpleName})")
+						logger.lifecycle("Hytale asset attempt ${attempt}/3 failed for '${remotePatchline}': ${remoteFailure.message}")
 					}
-				} finally {
-					zipFile.close()
 				}
-
-				HytaleAssetCache.record(assetsZip, patch, version, assetLookupUrl)
-				logger.lifecycle("Cached extracted Hytale assets zip at ${assetsZip} (${BasicUtils.formatBytes(assetsZip.length())})")
-				return
-			} catch (Exception e) {
-				remoteFailure = e
+				if (successfulLookup != null) {
+					break
+				}
 			}
 
+			if (successfulLookup != null) {
+				HytaleAssetCache.record(tmpAssetsZip, patch, version, successfulLookup)
+				try {
+					atomicMoveIntoPlace(tmpWrapper, wrapper)
+					atomicMoveIntoPlace(tmpAssetsZip, assetsZip)
+					atomicMoveIntoPlace(HytaleAssetCache.metadataFile(tmpAssetsZip), HytaleAssetCache.metadataFile(assetsZip))
+				} finally {
+					deleteIfExistsQuietly(HytaleAssetCache.metadataFile(tmpAssetsZip), logger)
+				}
+				logger.lifecycle("Cached extracted Hytale assets zip at ${assetsZip} (${BasicUtils.formatBytes(assetsZip.length())})")
+				return
+			}
+
+			if (recoverLocalAssets(assetsZip, patch, version)) {
+				return
+			}
+			def fallbackMessage = allowLocalFallback.get() ? 'No usable local fallback was found or an existing verified cache was preserved.' : 'Automatic local fallback is disabled.'
 			throw new GradleException(
-			"Failed to resolve Hytale assets for ${patch}/${version}. Automatic local fallback is disabled because the launcher Assets.zip version cannot be verified. Use -Phytale_home=/path/to/Assets.zip to explicitly select matching local assets.",
-			remoteFailure
-			)
+					"Failed to resolve Hytale assets for ${patch}/${version}. Remote failure: ${remoteFailure?.message}. ${fallbackMessage} Use -Phytale_home=/path/to/Assets.zip to explicitly select matching local assets.",
+					remoteFailure)
+
 		} finally {
 			client.close()
 			cleanupTemporaryDownloadFiles(wrapper, assetsZip)

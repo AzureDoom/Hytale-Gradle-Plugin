@@ -225,6 +225,7 @@ final class HytaleCoreTaskRegistrar {
 			tokenCacheFile.set(project.layout.file(tokenFileProvider))
 			refreshAssets.set(project.gradle.startParameter.refreshDependencies ||
 					project.providers.gradleProperty('refreshHytaleAssets').map { it.toBoolean() }.getOrElse(false))
+			allowLocalFallback.set(project.providers.gradleProperty('hytale_allow_local_fallback').map { it.toBoolean() }.orElse(true))
 			mustRunAfter('cleanHytaleCache', 'cleanHytaleAssetsCache')
 		}
 

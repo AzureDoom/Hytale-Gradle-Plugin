@@ -37,6 +37,11 @@ final class HytaleAssetCache {
 	}
 
 	static boolean matches(File assets, String patchline, String version) {
+		def source = metadata(assets).source
+		return (source == null || source == 'remote') && integrityMatches(assets, patchline, version)
+	}
+
+	static boolean integrityMatches(File assets, String patchline, String version) {
 		try {
 			def info = metadata(assets)
 			if (!assets.isFile() || info.patchline != patchline || info.version != version || info.size != assets.length()) {
@@ -50,12 +55,12 @@ final class HytaleAssetCache {
 		}
 	}
 
-	static void record(File assets, String patchline, String version, String origin) {
+	static void record(File assets, String patchline, String version, String origin, String source = 'remote') {
 		def target = metadataFile(assets)
 		def temporary = Files.createTempFile(target.parentFile.toPath(), 'assets-metadata-', '.tmp')
 		try {
 			Files.writeString(temporary, JsonOutput.toJson([
-				patchline: patchline, version: version, origin: origin,
+				patchline: patchline, version: version, origin: origin, source: source,
 				size: assets.length(), sha256: sha256(assets)
 			]))
 			try {
