@@ -376,7 +376,10 @@ class DownloadAssetsZipTaskTest extends Specification {
 
 		then:
 		lookups.size() == 3
-		downloads == ['https://download.example.test/wrapper-1.jar', 'https://download.example.test/wrapper-3.jar']
+		downloads == [
+			'https://download.example.test/wrapper-1.jar',
+			'https://download.example.test/wrapper-3.jar'
+		]
 		HytaleAssetCache.matches(task.resolvedAssetsZip.get().asFile, 'prerelease', '1.0.0')
 	}
 
@@ -492,7 +495,11 @@ class DownloadAssetsZipTaskTest extends Specification {
 		}
 
 		then:
-		requests == [[manifestLookup, 'access-1'], [manifestUrl, null], [archiveLookup, 'access-1']] * (validChecksum ? 1 : 3)
+		requests == [
+			[manifestLookup, 'access-1'],
+			[manifestUrl, null],
+			[archiveLookup, 'access-1']
+		] * (validChecksum ? 1 : 3)
 		downloads == [archiveUrl] * (validChecksum ? 1 : 3)
 		(failure == null) == validChecksum
 		validChecksum || failure.message.contains('SHA-256 does not match Hytale manifest')
@@ -542,7 +549,11 @@ class DownloadAssetsZipTaskTest extends Specification {
 		task.download()
 
 		then:
-		requests == [[manifestLookup, 'access-1'], [manifestUrl, null], [historicalLookup, 'access-1']]
+		requests == [
+			[manifestLookup, 'access-1'],
+			[manifestUrl, null],
+			[historicalLookup, 'access-1']
+		]
 		HytaleAssetCache.metadata(task.resolvedAssetsZip.get().asFile).origin == historicalLookup
 	}
 

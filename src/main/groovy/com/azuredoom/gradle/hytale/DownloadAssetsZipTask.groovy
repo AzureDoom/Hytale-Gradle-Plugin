@@ -626,9 +626,8 @@ Code: ${userCode}
 			}
 			def fallbackMessage = allowLocalFallback.get() ? 'No usable local fallback was found or an existing verified cache was preserved.' : 'Automatic local fallback is disabled.'
 			throw new GradleException(
-					"Failed to resolve Hytale assets for ${patch}/${version}. Remote failure: ${remoteFailure?.message}. ${fallbackMessage} Use -Phytale_home=/path/to/Assets.zip to explicitly select matching local assets.",
-					remoteFailure)
-
+			"Failed to resolve Hytale assets for ${patch}/${version}. Remote failure: ${remoteFailure?.message}. ${fallbackMessage} Use -Phytale_home=/path/to/Assets.zip to explicitly select matching local assets.",
+			remoteFailure)
 		} finally {
 			client.close()
 			cleanupTemporaryDownloadFiles(wrapper, assetsZip)
